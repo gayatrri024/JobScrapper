@@ -70,9 +70,16 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 TIMEOUT = 30
 WORKDAY_GAP = 4.0           # seconds between Workday requests; Workday blocks fast clients
+WORKDAY_COOLDOWN = 40 * 60  # seconds to pause Workday checks after HTTP 429
+HOST_COOLDOWN = 15 * 60     # seconds to pause other hosts after HTTP 429
 WORKDAY_MAX_PAGES = 5       # 20 jobs a page, newest first
 MAX_DETAIL_FETCHES = 12     # per company per check, to read "X+ years" from descriptions
 ALERT_MAX_AGE_DAYS = 1      # for sites we only read the newest jobs of, alert on jobs this fresh
+
+DEFAULT_SKILLS = [
+    "AWS", "Terraform", "Kubernetes", "Docker",
+    "GitHub Actions", "Linux", "Monitoring", "Cloud Infrastructure",
+]
 
 DEFAULT_CONFIG = {
     "profile": {},
@@ -167,11 +174,42 @@ PLACE_ALIASES = {
 }
 
 
+REMOTE_TERMS = ("remote", "work from home", "wfh", "virtual", "telecommute", "home based", "homebased", "anywhere")
+SKILL_KEYWORDS = {
+    "AWS": ("aws", "amazon web services", "ec2", "eks", "ecs", "s3", "iam", "vpc", "lambda", "cloudformation", "route 53", "route53", "rds"),
+    "Terraform": ("terraform", "opentofu", "infrastructure as code", "iac"),
+    "Kubernetes": ("kubernetes", "k8s", "helm", "argocd", "argo cd", "kubectl", "eks"),
+    "Docker": ("docker", "container", "containers", "containerization", "dockerfile"),
+    "GitHub Actions": ("github actions", "github workflow"),
+    "Linux": ("linux", "ubuntu", "rhel", "red hat enterprise linux", "centos", "bash", "shell scripting", "unix"),
+    "Monitoring": ("monitoring", "observability", "prometheus", "grafana", "datadog", "cloudwatch", "splunk", "elk", "new relic", "dynatrace", "alerting", "pagerduty", "opentelemetry"),
+    "Cloud Infrastructure": ("cloud infrastructure", "cloud infra", "cloud engineering", "cloud platform", "infrastructure", "vpc", "networking", "load balancer", "load balancing", "auto scaling", "autoscaling", "ansible"),
+}
+CICD_ADJACENT = ("ci/cd", "ci cd", "cicd")
 # --------------------------------------------------------------------------- #
 # Small helpers
 # --------------------------------------------------------------------------- #
 class FetchError(Exception):
     pass
+
+
+def _is_upper_in_india(seg):
+    return bool(re.search(r"(?:^|[,\-/|]\s*)IN(?:\s*[,\-/|]|$)", seg or ""))
+
+
+def is_india_remote(loc):
+    """True for India-wide remote labels (e.g. 'India Remote', 'Work From Home India'),
+    without matching global remote or non-India remote segments."""
+    if not loc:
+        return False
+    for seg in re.split(r"[|;\n]+", loc):
+        has_remote = any(has_phrase(seg, r) for r in REMOTE_TERMS)
+        if not has_remote:
+            continue
+        has_india = any(has_phrase(seg, p) for p in INDIA_PLACES) or _is_upper_in_india(seg)
+        if has_india:
+            return True
+    return False
 
 
 def now_utc():
@@ -229,34 +267,180 @@ def parse_iso(s):
 
 NUM_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
              "eight": 8, "nine": 9, "ten": 10, "twelve": 12, "fifteen": 15}
-YEARS_RE = re.compile(r"(?<![\d.$])(\d{1,2})\s*(?:\+|plus)?\s*(?:(?:-|–|—|to)\s*\d{1,2}\s*\+?\s*)?"
-                      r"(?:years?|yrs?)\b", re.I)
+EXP_CONTEXT_RE = re.compile(r"experience|\bexp\b|working|industry|professional|background|hands[- ]?on", re.I)
+RANGE_YEARS_RE = re.compile(
+    r"(?<![\d.$])(\d{1,2})\s*(?:\+|plus)?\s*(?:-|–|—|to)\s*(\d{1,2})\s*(?:\+|plus)?\s*(?:years?|yrs?)\b",
+    re.I,
+)
+YEARS_RE = re.compile(
+    r"(?<![\d.$])(\d{1,2})\s*(?:\+|plus)?\s*(?:(?:-|–|—|to)\s*\d{1,2}\s*\+?\s*)?(?:years?|yrs?)\b",
+    re.I,
+)
+VAGUE_EXP_RE = re.compile(
+    r"\b(?:relevant|proven|prior|hands[- ]?on|several|multiple|solid|extensive|strong)\s+(?:years?\s+of\s+)?experience\b"
+    r"|\bexperienced\b",
+    re.I,
+)
+
+
+def _normalize_num_words(text):
+    return re.sub(r"\b(%s)\b" % "|".join(NUM_WORDS),
+                  lambda m: str(NUM_WORDS[m.group(1).lower()]), text, flags=re.I)
 
 
 def min_years(text):
     """Smallest 'N years of experience' a description asks for, or None."""
     if not text:
         return None
-    t = re.sub(r"\b(%s)\b" % "|".join(NUM_WORDS),
-               lambda m: str(NUM_WORDS[m.group(1).lower()]), text, flags=re.I)
+    t = _normalize_num_words(text)
     found = []
     for m in YEARS_RE.finditer(t):
         n = int(m.group(1))
-        around = t[max(0, m.start() - 40): m.end() + 80].lower()
-        if n <= 20 and re.search(r"experience|\bexp\b|working|industry|professional", around):
+        around = t[max(0, m.start() - 40): m.end() + 80]
+        if n <= 20 and EXP_CONTEXT_RE.search(around):
             found.append(n)
     return min(found) if found else None
 
 
-def mkjob(jid, title, location, url, posted=None, age_days=None, text=None):
+def extract_experience(title, text, has_description=True, max_years_target=3):
+    """Extract structured experience info and flag missing/unclear requirements."""
+    combined = f"{title or ''}\n{text or ''}".strip()
+    t = _normalize_num_words(combined)
+    ranges, singles = [], []
+    for m in RANGE_YEARS_RE.finditer(t):
+        lo, hi = int(m.group(1)), int(m.group(2))
+        around = t[max(0, m.start() - 40): m.end() + 80]
+        if lo <= 20 and hi <= 25 and lo <= hi and EXP_CONTEXT_RE.search(around):
+            ranges.append((lo, hi, f"{lo}-{hi} years"))
+    for m in YEARS_RE.finditer(t):
+        n = int(m.group(1))
+        around = t[max(0, m.start() - 40): m.end() + 80]
+        if n <= 20 and EXP_CONTEXT_RE.search(around):
+            plus = "+" if ("+" in m.group(0) or "plus" in m.group(0).lower()) else ""
+            singles.append((n, f"{n}{plus} years"))
+
+    min_y = min([r[0] for r in ranges] + [s[0] for s in singles], default=None)
+    if not has_description and min_y is None:
+        return {"min_years": None, "exp_text": "Description unavailable",
+                "exp_status": "unclear", "needs_manual_review": True}
+    if not ranges and not singles:
+        if VAGUE_EXP_RE.search(combined):
+            return {"min_years": None, "exp_text": "Unclear (no year count stated)",
+                    "exp_status": "unclear", "needs_manual_review": True}
+        return {"min_years": None, "exp_text": "Not specified",
+                "exp_status": "missing", "needs_manual_review": True}
+
+    distinct_mins = {r[0] for r in ranges} | {s[0] for s in singles}
+    straddles_target = (
+        max_years_target is not None
+        and any(lo <= max_years_target < hi for lo, hi, _ in ranges)
+    )
+    conflicting = (
+        max_years_target is not None
+        and len(distinct_mins) > 1
+        and min_y <= max_years_target < max(distinct_mins)
+    )
+    if ranges:
+        # Prefer the range with the smallest lower bound
+        lo, hi, label = min(ranges, key=lambda r: (r[0], r[1]))
+    else:
+        _, label = min(singles, key=lambda s: s[0])
+
+    if straddles_target or conflicting:
+        note = f"{label} (unclear/mixed upper bound)"
+        return {"min_years": min_y, "exp_text": note,
+                "exp_status": "unclear", "needs_manual_review": True}
+    return {"min_years": min_y, "exp_text": label,
+            "exp_status": "clear", "needs_manual_review": False}
+
+
+def score_job(title, text, profile, has_description=True):
+    """Score relevance (0-100) from target skills and role-title alignment."""
+    haystack = f"{title or ''}\n{text or ''}"
+    skills = profile.get("skills") or DEFAULT_SKILLS
+    matched = []
+    skill_pts = 0
+    for skill in skills:
+        syns = SKILL_KEYWORDS.get(skill) or (skill.lower(),)
+        if any(has_phrase(haystack, syn) for syn in syns):
+            matched.append(skill)
+            skill_pts += 10
+        elif skill.lower() == "github actions" and any(has_phrase(haystack, c) for c in CICD_ADJACENT):
+            matched.append("CI/CD (near GitHub Actions)")
+            skill_pts += 6
+    skill_cap = max(1, len(skills)) * 10
+    scaled_skill_pts = round(80 * min(skill_pts, skill_cap) / skill_cap)
+
+    roles = profile.get("roles") or []
+    if any(has_phrase(title, r) for r in roles):
+        role_pts = 20
+    elif any(has_words(title, r) for r in roles):
+        role_pts = 14
+    else:
+        role_pts = 0
+    total = min(100, scaled_skill_pts + role_pts)
+    return {
+        "score": total,
+        "matched_skills": matched,
+        "score_basis": "title + description" if has_description else "title only",
+    }
+
+
+def canonical_url(url):
+    """Normalize URL by dropping tracking query parameters and trailing slash."""
+    if not url:
+        return ""
+    u = urllib.parse.urlsplit(url.strip())
+    drop_keys = {"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "ref", "src", "source"}
+    qs = [(k, v) for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True)
+          if k.lower() not in drop_keys]
+    path = u.path.rstrip("/") or "/"
+    return urllib.parse.urlunsplit((u.scheme.lower(), u.netloc.lower(), path, urllib.parse.urlencode(qs), ""))
+
+
+def vacancy_fingerprint(company_name, title, location):
+    """Canonical vacancy key based on company, normalized title, and location."""
+    return f"{norm_name(company_name)}|{' '.join(_words(title))}|{' '.join(_words(location))}"
+
+
+def format_posted_date(posted=None, age_days=None, posted_raw=None):
+    """Human-readable original posting date string without fabricating precision."""
+    if posted is not None:
+        return posted.strftime("%Y-%m-%d")
+    if posted_raw:
+        raw = str(posted_raw).strip()
+        if re.match(r"^\d{4}-\d{2}-\d{2}", raw):
+            return raw[:10]
+        if "+" in raw and age_days is not None:
+            approx = (now_utc().date() - timedelta(days=age_days)).strftime("%Y-%m-%d")
+            return f"{raw} (<= {approx})"
+        if age_days is not None:
+            approx = (now_utc().date() - timedelta(days=age_days)).strftime("%Y-%m-%d")
+            return f"{approx} ({raw})"
+        return raw
+    if age_days is not None:
+        return (now_utc().date() - timedelta(days=age_days)).strftime("%Y-%m-%d")
+    return "Not shown by source"
+
+
+def mkjob(jid, title, location, url, posted=None, age_days=None, text=None, posted_raw=None):
     if posted is not None:
         age_h, precision = max(0.0, (now_utc() - posted).total_seconds() / 3600), "time"
     elif age_days is not None:
         age_h, precision = max(0, age_days) * 24.0, "day"
     else:
         age_h, precision = None, "time"
-    return {"id": str(jid), "title": (title or "").strip(), "location": (location or "").strip(),
-            "url": url or "", "age_h": age_h, "precision": precision, "text": text}
+    return {
+        "id": str(jid),
+        "title": (title or "").strip(),
+        "location": (location or "").strip(),
+        "url": url or "",
+        "age_h": age_h,
+        "precision": precision,
+        "text": text,
+        "posted_date": format_posted_date(posted=posted, age_days=age_days, posted_raw=posted_raw),
+        "posted_raw": posted_raw or "",
+    }
 
 
 def age_label(j):
@@ -309,7 +493,26 @@ def ask_yes(prompt, default=True):
 # HTTP (standard library only; falls back to the system's curl if Python's
 # own certificates are missing, which happens with python.org installs on Mac)
 # --------------------------------------------------------------------------- #
-_state = {"curl": False, "last_workday": 0.0, "workday_blocked": False}
+_state = {"curl": False, "last_workday": 0.0, "workday_blocked": False, "rate_limits": None}
+
+
+def bind_rate_limits(state):
+    _state["rate_limits"] = state.setdefault("rate_limits", {})
+
+
+def _rate_limit_key(url, workday):
+    return "workday" if workday else urllib.parse.urlparse(url).netloc.lower()
+
+
+def _cooldown_message(key, until_ts):
+    until_str = datetime.fromtimestamp(until_ts).strftime("%I:%M %p").lstrip("0")
+    label = "Workday" if key == "workday" else key
+    return f"{label} asked us to slow down; cooling down until {until_str} (not retrying early)"
+
+
+def _record_cooldown(key, seconds):
+    if _state["rate_limits"] is not None:
+        _state["rate_limits"][key] = {"until": int(time.time() + seconds)}
 
 
 def _via_urllib(url, method, data, headers):
@@ -342,8 +545,15 @@ def _is_cert_error(e):
 
 def http(url, method="GET", body=None, want="json", workday=False):
     host = urllib.parse.urlparse(url).netloc
+    rkey = _rate_limit_key(url, workday)
     if workday and _state["workday_blocked"]:
-        raise FetchError("Workday asked us to slow down; trying again at the next check")
+        raise FetchError("Workday asked us to slow down; trying again after cooldown")
+    if _state["rate_limits"] is not None:
+        cd = _state["rate_limits"].get(rkey)
+        if cd and cd.get("until", 0) > time.time():
+            if workday:
+                _state["workday_blocked"] = True
+            raise FetchError(_cooldown_message(rkey, cd["until"]))
     data = json.dumps(body).encode() if body is not None else None
     headers = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9",
                "Accept": "application/json" if want == "json" else "text/html,*/*"}
@@ -371,6 +581,8 @@ def http(url, method="GET", body=None, want="json", workday=False):
             time.sleep(2 * (attempt + 1))
             continue
         if code == 200:
+            if _state["rate_limits"] is not None and rkey in _state["rate_limits"]:
+                _state["rate_limits"].pop(rkey, None)
             text = raw.decode("utf-8", "replace")
             if want != "json":
                 return text
@@ -379,12 +591,11 @@ def http(url, method="GET", body=None, want="json", workday=False):
             except ValueError:
                 raise FetchError(f"{host} sent back a page instead of job data (it may be blocking scripts)")
         if code == 429:
+            cooldown = WORKDAY_COOLDOWN if workday else HOST_COOLDOWN
+            _record_cooldown(rkey, cooldown)
             if workday:
                 _state["workday_blocked"] = True
-                raise FetchError("Workday asked us to slow down; trying again at the next check")
-            err = FetchError(f"{host} is rate-limiting us")
-            time.sleep(5)
-            continue
+            raise FetchError(_cooldown_message(rkey, time.time() + cooldown))
         if code in (400, 401, 403, 404, 405, 410, 422):
             raise FetchError(f"HTTP {code} from {host}")
         err = FetchError(f"HTTP {code} from {host}")
@@ -472,16 +683,19 @@ def workday_days(s):
     return int(m.group(1)) if m else None
 
 
-def _workday_location_filter(data, places):
+def _workday_location_filter(data, places, india_remote=False):
     """Pick the Workday location facet (countries, cities...) that matches the
-    student's places, so we only download jobs there. {} if none fits."""
+    student's places (plus India-remote leaves when enabled). {} if none fits."""
     groups = []
+
+    def matches_leaf(desc):
+        return strict_place_match(desc, places) or (india_remote and is_india_remote(desc))
 
     def walk(f):
         leaves = [v for v in f.get("values") or [] if v.get("id") and "values" not in v]
         param = f.get("facetParameter") or ""
         if leaves and re.search(r"loc|country|site|region|city", param, re.I):
-            ids = [v["id"] for v in leaves if strict_place_match(v.get("descriptor"), places)]
+            ids = [v["id"] for v in leaves if matches_leaf(v.get("descriptor"))]
             total = sum(v.get("count") or 0 for v in leaves if v["id"] in ids)
             if ids:
                 groups.append((total, -len(ids), param, ids))
@@ -501,8 +715,9 @@ def fetch_workday(src, ctx):
     out, seen = [], set()
     places = [p for p in ctx.get("places") or [] if " ".join(_words(p)) != "remote"]
     use_filter = bool(places) and len(places) == len(ctx.get("places") or [])
+    india_remote = bool(ctx.get("india_remote"))
     cache = ctx.get("cache", {}).setdefault("workday_filters", {})
-    sig = ",".join(sorted(" ".join(_words(p)) for p in places))
+    sig = ",".join(sorted(" ".join(_words(p)) for p in places)) + ("|in_remote" if india_remote else "")
     cached = cache.get(src["key"])
     facets = cached["facets"] if (use_filter and cached and cached.get("sig") == sig
                                   and time.time() - cached.get("t", 0) < 7 * 86400) else None
@@ -519,7 +734,7 @@ def fetch_workday(src, ctx):
             raise
         facets, first = None, get(0, {})   # saved filter went stale
     if use_filter and facets is None:
-        facets = _workday_location_filter(first, places)
+        facets = _workday_location_filter(first, places, india_remote=india_remote)
         cache[src["key"]] = {"sig": sig, "facets": facets, "t": int(time.time())}
         if facets:
             first = get(0, facets)
@@ -532,10 +747,11 @@ def fetch_workday(src, ctx):
             if not path or path in seen:
                 continue
             seen.add(path)
-            days = workday_days(p.get("postedOn"))
+            posted_raw = p.get("postedOn") or ""
+            days = workday_days(posted_raw)
             ages.append(99 if days is None else days)
             out.append(mkjob(path, p.get("title"), p.get("locationsText"), src["web"] + path,
-                             age_days=days))
+                             age_days=days, posted_raw=posted_raw))
         # Most companies list newest first: then stop once a page reaches older jobs
         # than we need. A few sort differently; for those, read up to the page limit.
         # (one out-of-order job is allowed: some sites pin an old "featured" job on top)
@@ -556,7 +772,8 @@ def fetch_greenhouse(src, ctx):
     data = http(f"https://{src['api']}/v1/boards/{src['slug']}/jobs")
     return [mkjob(j["id"], j.get("title"), (j.get("location") or {}).get("name"),
                   j.get("absolute_url"),
-                  posted=parse_iso(j.get("first_published") or j.get("updated_at")))
+                  posted=parse_iso(j.get("first_published") or j.get("updated_at")),
+                  posted_raw=j.get("first_published") or j.get("updated_at"))
             for j in data.get("jobs") or []]
 
 
@@ -590,7 +807,8 @@ def fetch_ashby(src, ctx):
         if j.get("isRemote"):
             locs.append("Remote")
         out.append(mkjob(j["id"], j.get("title"), ", ".join(l for l in locs if l), j.get("jobUrl"),
-                         posted=parse_iso(j.get("publishedAt")), text=j.get("descriptionPlain") or ""))
+                         posted=parse_iso(j.get("publishedAt")), text=j.get("descriptionPlain") or "",
+                         posted_raw=j.get("publishedAt")))
     return out
 
 
@@ -607,7 +825,8 @@ def fetch_smartrecruiters(src, ctx):
                 where = (where + ", Remote").strip(", ")
             out.append(mkjob(j["id"], j.get("name"), where,
                              f"https://jobs.smartrecruiters.com/{src['slug']}/{j['id']}",
-                             posted=parse_iso(j.get("releasedDate"))))
+                             posted=parse_iso(j.get("releasedDate")),
+                             posted_raw=j.get("releasedDate")))
         offset += 100
         if len(content) < 100:
             break
@@ -643,8 +862,11 @@ def fetch_amazon(src, ctx):
                 days = None
             ages.append(99 if days is None else days)
             out.append(mkjob(jid, j.get("title"), j.get("normalized_location") or j.get("location"),
-                             "https://www.amazon.jobs" + (j.get("job_path") or ""), age_days=days,
-                             text=html_to_text(j.get("basic_qualifications"))))
+                             "https://www.amazon.jobs" + (j.get("job_path") or ""),
+                             posted=datetime.combine(posted, datetime.min.time(), tzinfo=timezone.utc) if days is not None else None,
+                             age_days=days,
+                             text=html_to_text(j.get("basic_qualifications")),
+                             posted_raw=j.get("posted_date")))
         if len(jobs) < 100 or (ages and min(ages) > ctx["days"]):
             break
     return out
@@ -675,7 +897,8 @@ def fetch_oracle(src, ctx):
             out.append(mkjob(jid, j.get("Title"), " | ".join(dict.fromkeys(l for l in locs if l)),
                              f"https://{src['host']}/hcmUI/CandidateExperience/en/sites/{src['site']}/job/{jid}",
                              age_days=days,
-                             text=f"{j.get('ExternalQualificationsStr') or ''} {j.get('ShortDescriptionStr') or ''}"))
+                             text=f"{j.get('ExternalQualificationsStr') or ''} {j.get('ShortDescriptionStr') or ''}",
+                             posted_raw=(j.get("PostedDate") or "")[:10]))
         if len(reqs) < 100 or (ages and max(ages) > ctx["days"]):
             break
     return out
@@ -749,10 +972,32 @@ def strict_place_match(loc, wanted):
     return bool(loc) and any(_norm(v) in n for w in wanted for v in expand_place(w))
 
 
-def loc_ok(loc, wanted):
-    if not wanted or not loc or is_multi_location(loc):
-        return True
-    return strict_place_match(loc, wanted)
+def india_remote_enabled(profile):
+    if isinstance(profile, dict):
+        if "india_remote" in profile:
+            return bool(profile["india_remote"])
+        return country_hint(profile) == "IND"
+    return False
+
+
+def location_bucket(loc, wanted_or_profile):
+    """Classify a job location into 'primary' (e.g. Pune/Maharashtra), 'india_remote',
+    'unknown' (pending detail fetch), or None (excluded)."""
+    profile = wanted_or_profile if isinstance(wanted_or_profile, dict) else {"locations": wanted_or_profile}
+    wanted = profile.get("locations") or []
+    if not loc or is_multi_location(loc):
+        return "unknown"
+    if wanted and strict_place_match(loc, wanted):
+        return "primary"
+    if india_remote_enabled(profile) and is_india_remote(loc):
+        return "india_remote"
+    if not wanted:
+        return "primary"
+    return None
+
+
+def loc_ok(loc, wanted_or_profile):
+    return location_bucket(loc, wanted_or_profile) is not None
 
 
 def title_ok(title, profile):
@@ -788,45 +1033,117 @@ def country_hint(profile):
     return None
 
 
+def _apply_job_analysis(j, title, text, profile, has_description):
+    mx = LEVELS.get(profile.get("level") or "any", LEVELS["any"]).get("max_years")
+    exp = extract_experience(title, text, has_description=has_description, max_years_target=mx)
+    rel = score_job(title, text, profile, has_description=has_description)
+    j.update(exp)
+    j.update(rel)
+    j["has_description"] = has_description
+    j["bucket"] = location_bucket(j.get("location"), profile) or "primary"
+
+
 def enrich(src, jobs, profile, state):
-    """Read descriptions (only for the few jobs that already match) to find
-    'N+ years' and, for Workday's '3 Locations', the actual cities."""
+    """Read descriptions (only for matching jobs) to extract experience requirements,
+    relevance scores, and full locations for Workday's 'N Locations'."""
     need_years = LEVELS.get(profile.get("level") or "any", LEVELS["any"]).get("max_years") is not None
+    need_skills = bool(profile.get("skills") or DEFAULT_SKILLS)
     fetches = 0
     for j in jobs:
         ckey = f"{src['key']}|{j['id']}"
         cached = state["details"].get(ckey)
-        if cached:
-            j["min_years"] = cached.get("y")
+        if cached and cached.get("v") == 2:
             if cached.get("loc"):
                 j["location"] = cached["loc"]
+            j["min_years"] = cached.get("y")
+            j["exp_text"] = cached.get("exp_text") or "Not specified"
+            j["exp_status"] = cached.get("exp_status") or "missing"
+            j["needs_manual_review"] = bool(cached.get("needs_manual_review", True))
+            j["score"] = cached.get("score", 0)
+            j["matched_skills"] = list(cached.get("matched_skills") or [])
+            j["score_basis"] = cached.get("score_basis") or "title + description"
+            j["has_description"] = bool(cached.get("has_description", True))
+            j["bucket"] = location_bucket(j.get("location"), profile) or "primary"
             continue
         if j.get("text") is not None:
-            j["min_years"] = min_years(j["text"])
+            _apply_job_analysis(j, j["title"], j["text"], profile, has_description=True)
             j["text"] = None
             continue
         multi = is_multi_location(j["location"])
         limit = 5 if src["ats"] == "workday" else MAX_DETAIL_FETCHES  # Workday blocks heavy use
-        if not (need_years or multi) or src["ats"] not in DETAILS or fetches >= limit:
+        if not (need_years or need_skills or multi) or src["ats"] not in DETAILS or fetches >= limit:
+            _apply_job_analysis(j, j["title"], "", profile, has_description=False)
             continue
         try:
             text, locs = DETAILS[src["ats"]](src, j)
         except FetchError:
+            _apply_job_analysis(j, j["title"], "", profile, has_description=False)
             continue
         fetches += 1
-        j["min_years"] = min_years(text)
         if locs:
             j["location"] = locs
-        state["details"][ckey] = {"y": j["min_years"], "loc": locs, "t": int(time.time())}
+        _apply_job_analysis(j, j["title"], text, profile, has_description=True)
+        state["details"][ckey] = {
+            "v": 2,
+            "y": j["min_years"],
+            "loc": locs,
+            "exp_text": j["exp_text"],
+            "exp_status": j["exp_status"],
+            "needs_manual_review": j["needs_manual_review"],
+            "score": j["score"],
+            "matched_skills": j["matched_skills"],
+            "score_basis": j["score_basis"],
+            "has_description": True,
+            "t": int(time.time()),
+        }
 
 
 def company_urls(c):
     return list(c.get("urls") or ([c["url"]] if c.get("url") else []))
 
 
-def check_source(src, profile, days, state, only_new):
-    ctx = {"days": days, "country": country_hint(profile),
-           "places": profile.get("locations") or [], "cache": state}
+def is_duplicate_job(state, src_key, company_name, job):
+    seen_ids = state["seen"].get(src_key) or {}
+    if job["id"] in seen_ids:
+        return True
+    curl = canonical_url(job.get("url"))
+    if curl and curl in state["seen_urls"]:
+        return True
+    fp = vacancy_fingerprint(company_name, job.get("title"), job.get("location"))
+    if fp and not is_multi_location(job.get("location")) and fp in state["seen_vacancies"]:
+        return True
+    return False
+
+
+def dedupe_jobs(company_name, jobs):
+    """Deduplicate vacancies within a check by canonical URL and (company, title, location)."""
+    by_key = {}
+    for j in jobs:
+        curl = canonical_url(j.get("url")) or j["id"]
+        fp = vacancy_fingerprint(company_name, j.get("title"), j.get("location"))
+        key = fp if not is_multi_location(j.get("location")) else curl
+        prev = by_key.get(key)
+        if prev is None or (j.get("score", 0), -(j.get("age_h") or 1e9)) > (prev.get("score", 0), -(prev.get("age_h") or 1e9)):
+            by_key[key] = j
+    out, seen_urls = [], set()
+    for j in by_key.values():
+        curl = canonical_url(j.get("url"))
+        if curl and curl in seen_urls:
+            continue
+        if curl:
+            seen_urls.add(curl)
+        out.append(j)
+    return out
+
+
+def check_source(src, company_name, profile, days, state, only_new):
+    ctx = {
+        "days": days,
+        "country": country_hint(profile),
+        "places": profile.get("locations") or [],
+        "india_remote": india_remote_enabled(profile),
+        "cache": state,
+    }
     raw = FETCHERS[src["ats"]](src, ctx)
     seen = state["seen"].get(src["key"])
     first = seen is None
@@ -839,37 +1156,40 @@ def check_source(src, profile, days, state, only_new):
         return not first and (t is None or time.time() - t <= max_days * 86400)
 
     if only_new:
-        pool = [] if first else [j for j in raw if j["id"] not in seen]
+        pool = [] if first else [j for j in raw if not is_duplicate_job(state, src["key"], company_name, j)]
         if src["ats"] not in FULL_BOARD:
             pool = [j for j in pool if recent(j, ALERT_MAX_AGE_DAYS)]
     else:
         pool = [j for j in raw if recent(j, days)]
-    locs = profile.get("locations") or []
-    cand = [j for j in pool if title_ok(j["title"], profile) and loc_ok(j["location"], locs)]
+    cand = [j for j in pool if title_ok(j["title"], profile) and loc_ok(j["location"], profile)]
     enrich(src, cand, profile, state)
-    final = [j for j in cand if years_ok(j, profile) and loc_ok(j["location"], locs)]
-    mark_seen(state, src["key"], raw)
+    final = [j for j in cand if years_ok(j, profile) and loc_ok(j["location"], profile)]
+    if only_new and not first:
+        final = [j for j in final if not is_duplicate_job(state, src["key"], company_name, j)]
+    for j in final:
+        j["source_company"] = company_name
+    mark_seen(state, src["key"], raw + final, company_name=company_name)
     return final, first
 
 
 def check_company(company, profile, days, state, only_new=False):
     """Checks every job site of a company. Returns (site names, matching jobs,
     whether this was the first look at all of them)."""
-    labels, jobs, firsts, errors = [], {}, [], []
+    labels, jobs, firsts, errors = [], [], [], []
     for url in company_urls(company):
         try:
             src = detect_source(url)
-            found, first = check_source(src, profile, days, state, only_new)
+            found, first = check_source(src, company["name"], profile, days, state, only_new)
         except (FetchError, ValueError) as e:
             errors.append(e)
             continue
         labels.append(src["label"])
         firsts.append(first)
-        for j in found:
-            jobs.setdefault(j["url"] or j["id"], j)
+        jobs.extend(found)
     if errors and not labels:
         raise errors[0]
-    final = sorted(jobs.values(), key=lambda j: j["age_h"] if j["age_h"] is not None else 1e9)
+    deduped = dedupe_jobs(company["name"], jobs)
+    final = sorted(deduped, key=lambda j: (-j.get("score", 0), j["age_h"] if j["age_h"] is not None else 1e9))
     return " + ".join(dict.fromkeys(labels)), final, all(firsts)
 
 
