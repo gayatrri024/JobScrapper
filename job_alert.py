@@ -1361,24 +1361,53 @@ def load_config():
 def load_state():
     st = load_json(STATE_PATH, {})
     st.setdefault("seen", {})
+    st.setdefault("seen_urls", {})
+    st.setdefault("seen_vacancies", {})
     st.setdefault("details", {})
     st.setdefault("alerts", [])
+    st.setdefault("rate_limits", {})
+    now = int(time.time())
+    for a in st["alerts"]:
+        j = a.get("job") or {}
+        curl = canonical_url(j.get("url"))
+        if curl:
+            st["seen_urls"].setdefault(curl, now)
+        fp = vacancy_fingerprint(a.get("company") or "", j.get("title"), j.get("location"))
+        if fp and not is_multi_location(j.get("location")):
+            st["seen_vacancies"].setdefault(fp, now)
+    bind_rate_limits(st)
     return st
 
 
-def mark_seen(state, key, jobs):
+def mark_seen(state, key, jobs, company_name=""):
     now = int(time.time())
     seen = state["seen"].setdefault(key, {})
     for j in jobs:
         seen.setdefault(j["id"], now)
+        curl = canonical_url(j.get("url"))
+        if curl:
+            state["seen_urls"].setdefault(curl, now)
+        if company_name and not is_multi_location(j.get("location")):
+            fp = vacancy_fingerprint(company_name, j.get("title"), j.get("location"))
+            if fp:
+                state["seen_vacancies"].setdefault(fp, now)
+
+
+def _prune_ts_map(mapping, cutoff, cap=15000):
+    if len(mapping) > cap or any(t < cutoff for t in mapping.values()):
+        keep = sorted(((t, k) for k, t in mapping.items() if t >= cutoff), reverse=True)[:cap]
+        return {k: t for t, k in keep}
+    return mapping
 
 
 def save_state(state):
     cutoff = time.time() - 120 * 86400
     for key, ids in state["seen"].items():
-        if len(ids) > 6000 or any(t < cutoff for t in ids.values()):
-            keep = sorted(((t, i) for i, t in ids.items() if t >= cutoff), reverse=True)[:6000]
-            state["seen"][key] = {i: t for t, i in keep}
+        state["seen"][key] = _prune_ts_map(ids, cutoff, cap=6000)
+    state["seen_urls"] = _prune_ts_map(state.get("seen_urls") or {}, cutoff)
+    state["seen_vacancies"] = _prune_ts_map(state.get("seen_vacancies") or {}, cutoff)
+    now = time.time()
+    state["rate_limits"] = {k: v for k, v in (state.get("rate_limits") or {}).items() if v.get("until", 0) > now}
     det_cut = time.time() - 60 * 86400
     state["details"] = {k: v for k, v in state["details"].items() if v.get("t", 0) >= det_cut}
     state["alerts"] = state["alerts"][-300:]
@@ -1465,14 +1494,15 @@ def send_alerts(cfg, company, jobs, people):
 CSS = """
 body{font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
      margin:0;background:#f5f6f8;color:#1c2330}
-main{max-width:860px;margin:0 auto;padding:28px 16px 64px}
-h1{font-size:22px;margin:0 0 4px}.sub{color:#5a6374;margin:0 0 22px}
+main{max-width:920px;margin:0 auto;padding:28px 16px 64px}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#5a6374;margin:0 0 18px}
+h2.group{font-size:18px;margin:24px 0 10px;padding-bottom:6px;border-bottom:2px solid #d7dde6}
 section{background:#fff;border:1px solid #e1e5ea;border-radius:10px;padding:16px 18px;margin:0 0 14px}
 h2{font-size:17px;margin:0 0 8px}h2 small{font-weight:400;color:#5a6374;font-size:13px}
-.job{border-top:1px solid #edf0f3;padding:10px 0}.job:first-of-type{border-top:0;padding-top:2px}
-.t{font-weight:600}.meta{color:#5a6374;font-size:13px}
-.tag{display:inline-block;border-radius:4px;padding:0 6px;font-size:12px;margin-left:6px;background:#e6f2ea;color:#1d6a3a}
-.tag.y{background:#fbefdf;color:#86500f}
+.job{border-top:1px solid #edf0f3;padding:12px 0}.job:first-of-type{border-top:0;padding-top:2px}
+.t{font-weight:600}.meta{color:#495264;font-size:13px;margin-top:3px}.url{font-size:12px;color:#5a6374;word-break:break-all;margin-top:2px}
+.tag{display:inline-block;border-radius:4px;padding:1px 7px;font-size:12px;margin-left:6px;background:#e6f2ea;color:#1d6a3a}
+.tag.y{background:#fbefdf;color:#86500f}.tag.s{background:#e7f0fd;color:#184a99}.tag.r{background:#efe8fc;color:#5a2ca0}
 a.b{display:inline-block;margin:6px 8px 0 0;padding:4px 11px;border-radius:6px;border:1px solid #c8d0db;
     text-decoration:none;color:#1c2330;font-size:13px}
 a.b.apply{background:#1d5dbd;border-color:#1d5dbd;color:#fff}
@@ -1482,15 +1512,35 @@ details{margin-top:8px}summary{cursor:pointer;color:#5a6374}
 """
 
 
-def _job_html(j, profile):
+def _job_html(j, profile, company_name=""):
     e = html.escape
+    src_company = j.get("source_company") or company_name
+    score = j.get("score")
+    basis = j.get("score_basis") or "title"
     tags = f'<span class="tag">{e(age_label(j))}</span>'
-    if j.get("min_years") is not None:
+    if score is not None:
+        tags += f'<span class="tag s">Score: {score}/100 ({e(basis)})</span>'
+    if j.get("bucket") == "india_remote":
+        tags += '<span class="tag r">India-Remote</span>'
+    exp_text = j.get("exp_text") or (f'{j["min_years"]}+ years' if j.get("min_years") is not None else "Not specified")
+    if j.get("needs_manual_review"):
+        tags += f'<span class="tag y">Manual review: {e(exp_text)}</span>'
+    else:
         cls = "tag" if years_ok(j, profile) else "tag y"
-        tags += f'<span class="{cls}">asks for {j["min_years"]}+ yrs</span>'
-    return (f'<div class="job"><div class="t">{e(j["title"])}{tags}</div>'
-            f'<div class="meta">{e(j["location"] or "Location not shown")}</div>'
-            f'<a class="b apply" href="{e(j["url"])}" target="_blank" rel="noopener">Apply</a></div>')
+        tags += f'<span class="{cls}">Exp: {e(exp_text)}</span>'
+    posted = j.get("posted_date") or age_label(j)
+    skills = ", ".join(j.get("matched_skills") or []) or "None matched yet"
+    return (
+        f'<div class="job"><div class="t">{e(j["title"])}{tags}</div>'
+        f'<div class="meta"><strong>Company:</strong> {e(src_company)} &middot; '
+        f'<strong>Location:</strong> {e(j["location"] or "Location not shown")} &middot; '
+        f'<strong>Posted:</strong> {e(posted)}</div>'
+        f'<div class="meta"><strong>Experience:</strong> {e(exp_text)}'
+        f'{" (Flagged for manual review)" if j.get("needs_manual_review") else ""} &middot; '
+        f'<strong>Matched skills:</strong> {e(skills)}</div>'
+        f'<div class="url"><strong>Direct URL:</strong> <a href="{e(j["url"])}" target="_blank" rel="noopener">{e(j["url"])}</a></div>'
+        f'<a class="b apply" href="{e(j["url"])}" target="_blank" rel="noopener">Apply</a></div>'
+    )
 
 
 def _people_html(people):
@@ -1499,19 +1549,43 @@ def _people_html(people):
     return f'<div class="people">Ask for a referral (opens LinkedIn):<br>{links}</div>'
 
 
-def write_results_html(path, heading, subtitle, blocks, profile):
+def _render_bucket_section(parts, heading, blocks, bucket, profile):
     e = html.escape
-    with_jobs = [b for b in blocks if b["jobs"]]
+    matched_blocks = []
+    for b in blocks:
+        jobs = [j for j in b["jobs"] if (j.get("bucket") or "primary") == bucket]
+        if jobs:
+            matched_blocks.append((b, jobs))
+    total = sum(len(jobs) for _, jobs in matched_blocks)
+    parts.append(f"<h2 class='group'>{e(heading)} <small>({total} job(s))</small></h2>")
+    if not matched_blocks:
+        parts.append("<section><div class='none'>No matching jobs in this section for this period.</div></section>")
+        return
+    for b, jobs in matched_blocks:
+        parts.append(f"<section><h2>{e(b['name'])} <small>{len(jobs)} job(s) &middot; {e(b.get('label', ''))}</small></h2>")
+        parts += [_job_html(j, profile, b["name"]) for j in jobs]
+        parts.append(_people_html(b["people"]) + "</section>")
+
+
+def write_results_html(path, heading, subtitle, blocks, profile, split_sections=True):
+    e = html.escape
     without = [b for b in blocks if not b["jobs"]]
     parts = [f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
              f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
              f"<title>{e(heading)}</title><style>{CSS}</style></head><body><main>"
              f"<h1>{e(heading)}</h1><p class='sub'>{e(subtitle)}</p>"]
-    for b in with_jobs:
-        parts.append(f"<section><h2>{e(b['name'])} <small>{len(b['jobs'])} job(s) &middot; "
-                     f"{e(b.get('label', ''))}</small></h2>")
-        parts += [_job_html(j, profile) for j in b["jobs"]]
-        parts.append(_people_html(b["people"]) + "</section>")
+    if split_sections:
+        locs_label = ", ".join(profile.get("locations") or []) or "Primary Location"
+        _render_bucket_section(parts, f"{locs_label} Jobs", blocks, "primary", profile)
+        if india_remote_enabled(profile):
+            _render_bucket_section(parts, "India-Wide Remote Jobs", blocks, "india_remote", profile)
+    else:
+        for b in [b for b in blocks if b["jobs"]]:
+            parts.append(f"<section><h2>{e(b['name'])} <small>{len(b['jobs'])} job(s) &middot; {e(b.get('label', ''))}</small></h2>")
+            parts += [_job_html(j, profile, b["name"]) for j in b["jobs"]]
+            parts.append(_people_html(b["people"]) + "</section>")
+    if without:
+        parts.append("<h2 class='group'>Other Monitored Companies &amp; Check Status</h2>")
     for b in without:
         parts.append(f"<section><h2>{e(b['name'])} <small>{e(b.get('label', ''))}</small></h2>")
         link = (f" <a href='{e(b['careers'])}' target='_blank' rel='noopener'>Open their careers page</a>"
@@ -1532,16 +1606,20 @@ def write_results_html(path, heading, subtitle, blocks, profile):
 def write_alerts_html(state, profile):
     by_company = []
     for a in reversed(state["alerts"]):
+        job = dict(a["job"])
+        job.setdefault("source_company", a["company"])
         by_company.append({"name": f"{a['company']} - {a['when']}", "label": "",
-                           "jobs": [a["job"]], "people": [tuple(p) for p in a["people"]]})
+                           "jobs": [job], "people": [tuple(p) for p in a["people"]]})
     write_results_html(ALERTS_HTML, "New job alerts", "Newest first. Click Apply as early as you can.",
-                       by_company or [{"name": "No alerts yet", "jobs": [], "people": []}], profile)
+                       by_company or [{"name": "No alerts yet", "jobs": [], "people": []}],
+                       profile, split_sections=bool(by_company))
 
 
-def print_block(b, show_empty):
-    if not b["jobs"] and not show_empty:
+def print_block(b, show_empty, bucket=None):
+    jobs = [j for j in b["jobs"] if bucket is None or (j.get("bucket") or "primary") == bucket]
+    if not jobs and not show_empty:
         return
-    print(f"\n== {b['name']} ==  " + (f"{len(b['jobs'])} job(s)" if b["jobs"] else
+    print(f"\n== {b['name']} ==  " + (f"{len(jobs)} job(s)" if jobs else
                                       ("could not check" if b.get("error") else
                                        "can't read this careers site" if b.get("unsupported") else
                                        "no matching jobs")))
@@ -1549,10 +1627,15 @@ def print_block(b, show_empty):
         print(f"   {b['error']}")
     if (b.get("unsupported") or b.get("error")) and b.get("careers"):
         print(f"   Careers page: {b['careers']}")
-    for j in b["jobs"]:
-        extra = f"  |  asks for {j['min_years']}+ yrs" if j.get("min_years") is not None else ""
-        print(f" * {j['title']}")
-        print(f"   {j['location'] or 'Location not shown'}  |  {age_label(j)}{extra}")
+    for j in jobs:
+        exp = j.get("exp_text") or (f"{j['min_years']}+ yrs" if j.get("min_years") is not None else "Not specified")
+        review = " [MANUAL REVIEW]" if j.get("needs_manual_review") else ""
+        score = f"Score: {j['score']}/100" if j.get("score") is not None else ""
+        posted = j.get("posted_date") or age_label(j)
+        skills = ", ".join(j.get("matched_skills") or []) or "none"
+        print(f" * {j['title']}  [{score}]")
+        print(f"   Company: {j.get('source_company') or b['name']}  |  Location: {j['location'] or 'Location not shown'}")
+        print(f"   Posted: {posted}  |  Experience: {exp}{review}  |  Skills: {skills}")
         print(f"   Apply: {j['url']}")
     print("   Ask for a referral (LinkedIn):")
     for label, url in b["people"]:
@@ -1593,8 +1676,35 @@ def run_checks(companies, profile, days, state, progress=True):
 def describe_profile(profile, days):
     level = LEVELS.get(profile.get("level") or "any", LEVELS["any"])["label"]
     where = ", ".join(profile.get("locations") or []) or "anywhere"
+    if india_remote_enabled(profile):
+        where += " + India-wide Remote"
     period = "the last 24 hours" if days == 1 else f"the last {days} days"
     return f"{profile.get('role_label', 'Jobs').title()} roles, {level.lower()}, in {where}, posted in {period}."
+
+
+def _print_grouped_results(blocks, profile, show_empty=False):
+    locs_label = ", ".join(profile.get("locations") or []) or "Primary Location"
+    print(f"\n=== {locs_label} Jobs ===")
+    any_primary = False
+    for b in blocks:
+        if any((j.get("bucket") or "primary") == "primary" for j in b["jobs"]):
+            any_primary = True
+        print_block(b, show_empty=False, bucket="primary")
+    if not any_primary:
+        print("  (none)")
+    if india_remote_enabled(profile):
+        print("\n=== India-Wide Remote Jobs ===")
+        any_remote = False
+        for b in blocks:
+            if any(j.get("bucket") == "india_remote" for j in b["jobs"]):
+                any_remote = True
+            print_block(b, show_empty=False, bucket="india_remote")
+        if not any_remote:
+            print("  (none)")
+    if show_empty:
+        for b in blocks:
+            if not b["jobs"]:
+                print_block(b, show_empty=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -1609,8 +1719,7 @@ def cmd_today(args, cfg):
     blocks = run_checks(cfg["companies"], cfg["profile"], days, state)
     save_state(state)
     total = sum(len(b["jobs"]) for b in blocks)
-    for b in blocks:
-        print_block(b, show_empty=False)
+    _print_grouped_results(blocks, cfg["profile"], show_empty=False)
     print(f"\n{total} matching job(s). {describe_profile(cfg['profile'], days)}")
     if total == 0:
         print("Nothing new yet. Try  today --days 7  to see the past week.")
@@ -1648,8 +1757,7 @@ def cmd_search(args, cfg):
     days = max(1, args.days)
     blocks = run_checks(companies, profile, days, state)
     save_state(state)
-    for b in blocks:
-        print_block(b, show_empty=True)
+    _print_grouped_results(blocks, profile, show_empty=True)
     print(f"\n{describe_profile(profile, days)}")
     if not any(b["jobs"] for b in blocks):
         print("Nothing in that period. Try  --days 7  to see the past week.")
@@ -1680,16 +1788,18 @@ def cmd_run(args, cfg):
             _, new, first = check_company(c, profile, ALERT_MAX_AGE_DAYS, state, only_new=True)
         except (FetchError, ValueError) as e:
             log(f"{c['name']}: couldn't check ({e})")
+            save_state(state)
             continue
         if first:
             log(f"{c['name']}: started watching. You'll be alerted about jobs posted from now on.")
+            save_state(state)
             continue
         log(f"{c['name']}: {len(new)} new matching job(s)")
         if new:
             people = people_links(c["name"], profile)
             when = datetime.now().strftime("%d %b, %I:%M %p")
             for j in new:
-                log(f"  NEW {j['title']} | {j['location']} | {j['url']}")
+                log(f"  NEW [{j.get('score', 0)}/100] {j['title']} | {j['location']} | {j['url']}")
                 state["alerts"].append({"company": c["name"], "when": when, "job": j, "people": people})
             write_alerts_html(state, profile)
             send_alerts(cfg, c["name"], new, people)
@@ -1843,6 +1953,8 @@ def setup_from_flags(args, cfg):
     p.setdefault("level", "fresher")
     p.setdefault("locations", ["india"])
     p.setdefault("college", "")
+    p.setdefault("india_remote", country_hint(p) == "IND")
+    p.setdefault("skills", list(DEFAULT_SKILLS))
     cfg["profile"] = p
     save_json(CONFIG_PATH, cfg)
     level = LEVELS.get(p["level"], LEVELS["any"])["label"]
