@@ -52,6 +52,10 @@ import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
+import job_intel
+import referral_engine
+import dashboard_ui
+
 # Optional, for whoever hands this script out: put a link to your own copy of
 # companies.json here (for example a GitHub "raw" link). Every copy of the
 # script then picks up the companies you add, once a day.
@@ -84,7 +88,7 @@ DEFAULT_SKILLS = [
 DEFAULT_CONFIG = {
     "profile": {},
     "companies": [],
-    "check_every_minutes": 30,
+    "check_every_minutes": 360,
     "notify": {"desktop": True, "ntfy_topic": "", "telegram_bot_token": "", "telegram_chat_id": ""},
 }
 
@@ -141,7 +145,7 @@ LEVELS = {
                 "max_years": 1},
     "1-3": {"label": "1-3 years",
             "skip": SENIOR + ["iii", "iv", "3", "4", "sde3", "swe3", "intern", "internship"],
-            "max_years": 3},
+            "max_years": 3, "hard_max_years": 4},
     "3-6": {"label": "3-6 years",
             "skip": ["principal", "staff", "director", "vp", "vice president", "chief", "head",
                      "distinguished", "fellow"] + ENTRY,
@@ -510,9 +514,12 @@ def _cooldown_message(key, until_ts):
     return f"{label} asked us to slow down; cooling down until {until_str} (not retrying early)"
 
 
-def _record_cooldown(key, seconds):
+def _record_cooldown(key, base_seconds):
     if _state["rate_limits"] is not None:
-        _state["rate_limits"][key] = {"until": int(time.time() + seconds)}
+        prev = _state["rate_limits"].get(key) or {}
+        hits = int(prev.get("hits", 0)) + 1
+        secs = min(base_seconds * (2 ** min(hits - 1, 3)), 4 * 3600)
+        _state["rate_limits"][key] = {"until": int(time.time() + secs), "hits": hits}
 
 
 def _via_urllib(url, method, data, headers):
@@ -1001,6 +1008,8 @@ def loc_ok(loc, wanted_or_profile):
 
 
 def title_ok(title, profile):
+    if job_intel.is_excluded_title(title):
+        return False
     roles = profile.get("roles") or []
     matched = [r for r in roles if has_words(title, r)]
     if roles and not matched:
@@ -1020,7 +1029,8 @@ def title_ok(title, profile):
 
 
 def years_ok(job, profile):
-    mx = LEVELS.get(profile.get("level") or "any", LEVELS["any"]).get("max_years")
+    lvl = LEVELS.get(profile.get("level") or "any", LEVELS["any"])
+    mx = lvl.get("hard_max_years") if lvl.get("hard_max_years") is not None else lvl.get("max_years")
     y = job.get("min_years")
     return mx is None or y is None or y <= mx
 
@@ -1036,66 +1046,126 @@ def country_hint(profile):
 def _apply_job_analysis(j, title, text, profile, has_description):
     mx = LEVELS.get(profile.get("level") or "any", LEVELS["any"]).get("max_years")
     exp = extract_experience(title, text, has_description=has_description, max_years_target=mx)
-    rel = score_job(title, text, profile, has_description=has_description)
     j.update(exp)
-    j.update(rel)
     j["has_description"] = has_description
+    j["text_full"] = text or ""
     j["bucket"] = location_bucket(j.get("location"), profile) or "primary"
+    intel = job_intel.evaluate_job(j, profile, has_description=has_description)
+    j.update(intel)
 
 
-def enrich(src, jobs, profile, state):
-    """Read descriptions (only for matching jobs) to extract experience requirements,
-    relevance scores, and full locations for Workday's 'N Locations'."""
-    need_years = LEVELS.get(profile.get("level") or "any", LEVELS["any"]).get("max_years") is not None
-    need_skills = bool(profile.get("skills") or DEFAULT_SKILLS)
+def _persist_retained_job(state, company_name, src, j):
+    vkey = f"{norm_name(company_name)}|{j['id']}"
+    j["vacancy_key"] = vkey
+    j["source_company"] = company_name
+    j["ats"] = src.get("label") or src.get("ats") or ""
+    retained = {
+        "vacancy_key": vkey,
+        "id": j["id"],
+        "title": j["title"],
+        "source_company": company_name,
+        "ats": j["ats"],
+        "location": j.get("location") or "",
+        "url": j.get("url") or "",
+        "canonical_url": canonical_url(j.get("url") or ""),
+        "posted_date": j.get("posted_date") or "",
+        "last_verified_at": j.get("last_verified_at") or "",
+        "active_status": j.get("active_status") or "Verification required",
+        "verification_status": j.get("verification_status") or "Verification required",
+        "min_years": j.get("min_years"),
+        "exp_text": j.get("exp_text") or "Not specified",
+        "exp_status": j.get("exp_status") or "missing",
+        "needs_manual_review": bool(j.get("needs_manual_review")),
+        "exp_flagged": bool(j.get("exp_flagged")),
+        "score": j.get("score", 0),
+        "match_category": j.get("match_category") or "",
+        "match_explanation": j.get("match_explanation") or "",
+        "required_skills_found": list(j.get("required_skills_found") or []),
+        "preferred_skills_found": list(j.get("preferred_skills_found") or []),
+        "missing_skills": list(j.get("missing_skills") or []),
+        "salary_text": j.get("salary_text") or "Unknown",
+        "shift_text": j.get("shift_text") or "Not verified",
+        "shift_flagged": bool(j.get("shift_flagged")),
+        "bucket": j.get("bucket") or "primary",
+        "snippet": (j.get("text_full") or "")[:500],
+        "updated_at": int(time.time()),
+    }
+    state["jobs"][vkey] = retained
+    dashboard_ui.ensure_job_tracker_entry(state, retained)
+
+
+def enrich(src, jobs, profile, state, company_name="", allow_referral_network=True):
+    """Verify original application pages, extract experience/salary/shift/scoring,
+    retain job history, and run referral discovery for >= 70 matches."""
     fetches = 0
     for j in jobs:
         ckey = f"{src['key']}|{j['id']}"
         cached = state["details"].get(ckey)
-        if cached and cached.get("v") == 2:
+        if cached and cached.get("v") == 3 and (time.time() - cached.get("t", 0) < 6 * 3600):
             if cached.get("loc"):
                 j["location"] = cached["loc"]
-            j["min_years"] = cached.get("y")
-            j["exp_text"] = cached.get("exp_text") or "Not specified"
-            j["exp_status"] = cached.get("exp_status") or "missing"
-            j["needs_manual_review"] = bool(cached.get("needs_manual_review", True))
-            j["score"] = cached.get("score", 0)
-            j["matched_skills"] = list(cached.get("matched_skills") or [])
-            j["score_basis"] = cached.get("score_basis") or "title + description"
-            j["has_description"] = bool(cached.get("has_description", True))
-            j["bucket"] = location_bucket(j.get("location"), profile) or "primary"
-            continue
-        if j.get("text") is not None:
-            _apply_job_analysis(j, j["title"], j["text"], profile, has_description=True)
+            j["active_status"] = cached.get("active_status") or "Active"
+            j["verification_status"] = cached.get("verification_status") or "Verified"
+            j["last_verified_at"] = cached.get("last_verified_at") or ""
+            _apply_job_analysis(j, j["title"], cached.get("text") or "", profile, has_description=bool(cached.get("has_description", True)))
+        elif j.get("text") is not None:
+            # Verify original application URL before recommending (respecting Workday/ATS limits)
+            limit = 5 if src["ats"] == "workday" else MAX_DETAIL_FETCHES
+            if fetches < limit:
+                active_st, ver_st, ver_at, extra_txt, extra_locs = job_intel.verify_application_page(
+                    src, j, http_fn=http, detail_fn=DETAILS.get(src["ats"])
+                )
+                fetches += 1
+            else:
+                active_st, ver_st, ver_at, extra_txt, extra_locs = (
+                    "Verification required", "Verification required (batch cap)",
+                    datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "", ""
+                )
+            full_text = (j.get("text") or "") + ("\n" + extra_txt if extra_txt else "")
+            if extra_locs:
+                j["location"] = extra_locs
+            j["active_status"] = active_st
+            j["verification_status"] = ver_st
+            j["last_verified_at"] = ver_at
+            _apply_job_analysis(j, j["title"], full_text, profile, has_description=bool(full_text.strip()))
             j["text"] = None
-            continue
-        multi = is_multi_location(j["location"])
-        limit = 5 if src["ats"] == "workday" else MAX_DETAIL_FETCHES  # Workday blocks heavy use
-        if not (need_years or need_skills or multi) or src["ats"] not in DETAILS or fetches >= limit:
-            _apply_job_analysis(j, j["title"], "", profile, has_description=False)
-            continue
-        try:
-            text, locs = DETAILS[src["ats"]](src, j)
-        except FetchError:
-            _apply_job_analysis(j, j["title"], "", profile, has_description=False)
-            continue
-        fetches += 1
-        if locs:
-            j["location"] = locs
-        _apply_job_analysis(j, j["title"], text, profile, has_description=True)
-        state["details"][ckey] = {
-            "v": 2,
-            "y": j["min_years"],
-            "loc": locs,
-            "exp_text": j["exp_text"],
-            "exp_status": j["exp_status"],
-            "needs_manual_review": j["needs_manual_review"],
-            "score": j["score"],
-            "matched_skills": j["matched_skills"],
-            "score_basis": j["score_basis"],
-            "has_description": True,
-            "t": int(time.time()),
-        }
+            state["details"][ckey] = {
+                "v": 3, "loc": j["location"], "text": full_text[:8000],
+                "active_status": active_st, "verification_status": ver_st, "last_verified_at": ver_at,
+                "has_description": bool(full_text.strip()), "t": int(time.time()),
+            }
+        else:
+            limit = 5 if src["ats"] == "workday" else MAX_DETAIL_FETCHES
+            if src["ats"] in DETAILS and fetches < limit:
+                active_st, ver_st, ver_at, text, locs = job_intel.verify_application_page(
+                    src, j, http_fn=http, detail_fn=DETAILS[src["ats"]]
+                )
+                fetches += 1
+            else:
+                active_st, ver_st, ver_at, text, locs = (
+                    "Verification required", "Verification required (detail fetch skipped)",
+                    datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "", ""
+                )
+            if locs:
+                j["location"] = locs
+            has_desc = bool((text or "").strip())
+            j["active_status"] = active_st
+            j["verification_status"] = ver_st
+            j["last_verified_at"] = ver_at
+            _apply_job_analysis(j, j["title"], text or "", profile, has_description=has_desc)
+            if active_st != "Verification required" or has_desc:
+                state["details"][ckey] = {
+                    "v": 3, "loc": j["location"], "text": (text or "")[:8000],
+                    "active_status": active_st, "verification_status": ver_st, "last_verified_at": ver_at,
+                    "has_description": has_desc, "t": int(time.time()),
+                }
+
+        _persist_retained_job(state, company_name or src["key"], src, j)
+        if (j.get("score") or 0) >= 70 and j.get("active_status") != "Closed / Expired":
+            referral_engine.discover_referrals_for_job(
+                company_name or src["key"], j, profile, state, allow_network=allow_referral_network
+            )
+        j["text_full"] = None
 
 
 def company_urls(c):
@@ -1136,7 +1206,7 @@ def dedupe_jobs(company_name, jobs):
     return out
 
 
-def check_source(src, company_name, profile, days, state, only_new):
+def check_source(src, company_name, profile, days, state, only_new, allow_referral_network=True):
     ctx = {
         "days": days,
         "country": country_hint(profile),
@@ -1144,7 +1214,13 @@ def check_source(src, company_name, profile, days, state, only_new):
         "india_remote": india_remote_enabled(profile),
         "cache": state,
     }
-    raw = FETCHERS[src["ats"]](src, ctx)
+    try:
+        raw = FETCHERS[src["ats"]](src, ctx)
+    except Exception as e:
+        state.setdefault("source_status", {})[src["key"]] = {
+            "status": "fetch_error", "error": str(e), "checked_at": int(time.time()),
+        }
+        raise
     seen = state["seen"].get(src["key"])
     first = seen is None
 
@@ -1162,24 +1238,36 @@ def check_source(src, company_name, profile, days, state, only_new):
     else:
         pool = [j for j in raw if recent(j, days)]
     cand = [j for j in pool if title_ok(j["title"], profile) and loc_ok(j["location"], profile)]
-    enrich(src, cand, profile, state)
-    final = [j for j in cand if years_ok(j, profile) and loc_ok(j["location"], profile)]
+    enrich(src, cand, profile, state, company_name=company_name, allow_referral_network=allow_referral_network)
+    final = [
+        j for j in cand
+        if years_ok(j, profile) and loc_ok(j["location"], profile) and j.get("active_status") != "Closed / Expired"
+    ]
     if only_new and not first:
         final = [j for j in final if not is_duplicate_job(state, src["key"], company_name, j)]
     for j in final:
         j["source_company"] = company_name
+    state.setdefault("source_status", {})[src["key"]] = {
+        "status": "ok" if final else "no_matches",
+        "raw_count": len(raw),
+        "matched_count": len(final),
+        "checked_at": int(time.time()),
+    }
     mark_seen(state, src["key"], raw + final, company_name=company_name)
     return final, first
 
 
-def check_company(company, profile, days, state, only_new=False):
+def check_company(company, profile, days, state, only_new=False, allow_referral_network=True):
     """Checks every job site of a company. Returns (site names, matching jobs,
     whether this was the first look at all of them)."""
     labels, jobs, firsts, errors = [], [], [], []
     for url in company_urls(company):
         try:
             src = detect_source(url)
-            found, first = check_source(src, company["name"], profile, days, state, only_new)
+            found, first = check_source(
+                src, company["name"], profile, days, state, only_new,
+                allow_referral_network=allow_referral_network,
+            )
         except (FetchError, ValueError) as e:
             errors.append(e)
             continue
@@ -1355,6 +1443,12 @@ def load_config():
     cfg = load_json(CONFIG_PATH, None) or json.loads(json.dumps(DEFAULT_CONFIG))
     for k, v in DEFAULT_CONFIG.items():
         cfg.setdefault(k, json.loads(json.dumps(v)))
+    prof = cfg.setdefault("profile", {})
+    prof.setdefault("exclude_companies", list(job_intel.DEFAULT_EXCLUDED_COMPANIES))
+    cfg["companies"] = [
+        c for c in (cfg.get("companies") or [])
+        if not job_intel.is_excluded_company(c.get("name"), prof)
+    ]
     return cfg
 
 
@@ -1366,6 +1460,11 @@ def load_state():
     st.setdefault("details", {})
     st.setdefault("alerts", [])
     st.setdefault("rate_limits", {})
+    st.setdefault("jobs", {})
+    st.setdefault("applications", {})
+    st.setdefault("outreach", {})
+    st.setdefault("referrals_by_job", {})
+    st.setdefault("source_status", {})
     now = int(time.time())
     for a in st["alerts"]:
         j = a.get("job") or {}
@@ -1567,40 +1666,9 @@ def _render_bucket_section(parts, heading, blocks, bucket, profile):
         parts.append(_people_html(b["people"]) + "</section>")
 
 
-def write_results_html(path, heading, subtitle, blocks, profile, split_sections=True):
-    e = html.escape
-    without = [b for b in blocks if not b["jobs"]]
-    parts = [f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
-             f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-             f"<title>{e(heading)}</title><style>{CSS}</style></head><body><main>"
-             f"<h1>{e(heading)}</h1><p class='sub'>{e(subtitle)}</p>"]
-    if split_sections:
-        locs_label = ", ".join(profile.get("locations") or []) or "Primary Location"
-        _render_bucket_section(parts, f"{locs_label} Jobs", blocks, "primary", profile)
-        if india_remote_enabled(profile):
-            _render_bucket_section(parts, "India-Wide Remote Jobs", blocks, "india_remote", profile)
-    else:
-        for b in [b for b in blocks if b["jobs"]]:
-            parts.append(f"<section><h2>{e(b['name'])} <small>{len(b['jobs'])} job(s) &middot; {e(b.get('label', ''))}</small></h2>")
-            parts += [_job_html(j, profile, b["name"]) for j in b["jobs"]]
-            parts.append(_people_html(b["people"]) + "</section>")
-    if without:
-        parts.append("<h2 class='group'>Other Monitored Companies &amp; Check Status</h2>")
-    for b in without:
-        parts.append(f"<section><h2>{e(b['name'])} <small>{e(b.get('label', ''))}</small></h2>")
-        link = (f" <a href='{e(b['careers'])}' target='_blank' rel='noopener'>Open their careers page</a>"
-                if b.get("careers") else "")
-        if b.get("error"):
-            parts.append(f"<div class='err'>Couldn't check: {e(b['error'])}.{link}</div>")
-        elif b.get("unsupported"):
-            parts.append(f"<div class='none'>This script can't read {e(b['name'])}'s careers site.{link}</div>")
-        else:
-            parts.append("<div class='none'>No matching jobs in this period.</div>")
-        parts.append(_people_html(b["people"]) + "</section>")
-    parts.append("</main></body></html>")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("".join(parts))
+def write_results_html(path, heading, subtitle, blocks, profile, split_sections=True, state=None):
+    st = state if state is not None else load_state()
+    dashboard_ui.write_dashboard_file(path, st, profile, heading, subtitle, blocks=blocks)
 
 
 def write_alerts_html(state, profile):
@@ -1610,9 +1678,94 @@ def write_alerts_html(state, profile):
         job.setdefault("source_company", a["company"])
         by_company.append({"name": f"{a['company']} - {a['when']}", "label": "",
                            "jobs": [job], "people": [tuple(p) for p in a["people"]]})
-    write_results_html(ALERTS_HTML, "New job alerts", "Newest first. Click Apply as early as you can.",
-                       by_company or [{"name": "No alerts yet", "jobs": [], "people": []}],
-                       profile, split_sections=bool(by_company))
+    dashboard_ui.write_dashboard_file(
+        ALERTS_HTML, state, profile, "New job alerts",
+        "Newest first. Click Apply as early as you can.",
+        blocks=by_company or [{"name": "No alerts yet", "jobs": [], "people": []}],
+    )
+
+
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+        if pid <= 0:
+            return False
+        if platform.system() == "Windows":
+            r = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                capture_output=True, text=True, timeout=5, **_no_window(),
+            )
+            return str(pid) in (r.stdout or "")
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+class RunLock:
+    """Prevent overlapping job scans across scheduled runs and manual refreshes."""
+
+    def __init__(self, path=None):
+        self.path = path or os.path.join(DATA_DIR, "run.lock")
+        self.acquired = False
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        if os.path.exists(self.path):
+            info = load_json(self.path, {})
+            pid = info.get("pid")
+            started = info.get("started", 0)
+            if pid and (time.time() - started < 1800) and _pid_alive(pid):
+                return self
+        save_json(self.path, {"pid": os.getpid(), "started": int(time.time())})
+        self.acquired = True
+        return self
+
+    def __exit__(self, *args):
+        if self.acquired and os.path.exists(self.path):
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+
+
+def build_blocks_from_state(state, profile, companies=None):
+    """Build dashboard company blocks from retained state without making network calls."""
+    retained = list((state.get("jobs") or {}).values())
+    by_comp = {}
+    for j in retained:
+        if j.get("active_status") == "Closed / Expired":
+            continue
+        by_comp.setdefault(norm_name(j.get("source_company") or ""), []).append(j)
+    blocks = []
+    seen_c = set()
+    for c in (companies or []):
+        cname = c["name"]
+        seen_c.add(norm_name(cname))
+        jobs = sorted(by_comp.get(norm_name(cname), []), key=lambda x: (-x.get("score", 0), x.get("posted_date", "")))
+        b = {"name": cname, "jobs": jobs, "people": people_links(cname, profile)}
+        urls = company_urls(c)
+        if not urls:
+            b.update(unsupported=True, careers=c.get("careers", ""))
+        else:
+            src_info = {}
+            for u in urls:
+                try:
+                    src_key = detect_source(u)["key"]
+                    src_info = (state.get("source_status") or {}).get(src_key) or {}
+                    if src_info:
+                        break
+                except ValueError:
+                    pass
+            if src_info.get("status") == "fetch_error" and not jobs:
+                b["error"] = src_info.get("error") or "Source check error"
+            b["label"] = jobs[0].get("ats", "") if jobs else ""
+        blocks.append(b)
+    for k, jobs in by_comp.items():
+        if k not in seen_c and jobs:
+            cname = jobs[0].get("source_company") or k
+            blocks.append({"name": cname, "jobs": jobs, "label": jobs[0].get("ats", ""), "people": people_links(cname, profile)})
+    return blocks
 
 
 def print_block(b, show_empty, bucket=None):
@@ -1649,9 +1802,11 @@ def open_file(path):
         pass
 
 
-def run_checks(companies, profile, days, state, progress=True):
+def run_checks(companies, profile, days, state, progress=True, allow_referral_network=True):
     blocks = []
     for c in companies:
+        if job_intel.is_excluded_company(c.get("name"), profile):
+            continue
         b = {"name": c["name"], "jobs": [], "people": people_links(c["name"], profile)}
         urls = company_urls(c)
         if not urls:
@@ -1661,7 +1816,9 @@ def run_checks(companies, profile, days, state, progress=True):
         if progress:
             print(f"Checking {c['name']}...", end="", flush=True)
         try:
-            label, jobs, _ = check_company(c, profile, days, state)
+            label, jobs, _ = check_company(
+                c, profile, days, state, allow_referral_network=allow_referral_network
+            )
             b.update(jobs=jobs, label=label)
             if progress:
                 print(f" {len(jobs)} matching job(s)")
@@ -1714,18 +1871,22 @@ def cmd_today(args, cfg):
     if not cfg["companies"]:
         print("You're not watching any companies yet. Add some with:  add Google, Amazon, Stripe")
         return
-    state = load_state()
-    days = max(1, args.days)
-    blocks = run_checks(cfg["companies"], cfg["profile"], days, state)
-    save_state(state)
+    with RunLock() as lock:
+        if not lock.acquired:
+            print("Another Job Alert scan is already running. Try again in a moment.")
+            return
+        state = load_state()
+        days = max(1, getattr(args, "days", 1) or 1)
+        blocks = run_checks(cfg["companies"], cfg["profile"], days, state)
+        save_state(state)
     total = sum(len(b["jobs"]) for b in blocks)
     _print_grouped_results(blocks, cfg["profile"], show_empty=False)
     print(f"\n{total} matching job(s). {describe_profile(cfg['profile'], days)}")
     if total == 0:
         print("Nothing new yet. Try  today --days 7  to see the past week.")
-    write_results_html(RESULTS_HTML, "Jobs for you", describe_profile(cfg["profile"], days), blocks, cfg["profile"])
+    write_results_html(RESULTS_HTML, "Job Intelligence & Referral Dashboard", describe_profile(cfg["profile"], days), blocks, cfg["profile"], state=state)
     print(f"Clickable version: {RESULTS_HTML}")
-    if not args.no_open:
+    if not getattr(args, "no_open", False):
         open_file(RESULTS_HTML)
 
 
@@ -1745,6 +1906,9 @@ def cmd_search(args, cfg):
     directory = load_directory()
     companies = []
     for name in split_names(args.company):
+        if job_intel.is_excluded_company(name, profile):
+            print(f"{name}: excluded by profile settings.")
+            continue
         known = next((c for c in cfg["companies"] if norm_name(c["name"]) == norm_name(name)), None)
         c = known or resolve_company(name, directory, ask_user=interactive())
         if c is None:
@@ -1761,7 +1925,7 @@ def cmd_search(args, cfg):
     print(f"\n{describe_profile(profile, days)}")
     if not any(b["jobs"] for b in blocks):
         print("Nothing in that period. Try  --days 7  to see the past week.")
-    write_results_html(RESULTS_HTML, "Search results", describe_profile(profile, days), blocks, profile)
+    write_results_html(RESULTS_HTML, "Search results", describe_profile(profile, days), blocks, profile, state=state)
     print(f"Clickable version: {RESULTS_HTML}")
     if not args.no_open:
         open_file(RESULTS_HTML)
@@ -1778,35 +1942,127 @@ def cmd_run(args, cfg):
     if not cfg["companies"]:
         log("No companies to check. Run setup first.")
         return
-    state = load_state()
-    profile = cfg["profile"]
-    found = 0
-    for c in cfg["companies"]:
-        if not company_urls(c):
-            continue
-        try:
-            _, new, first = check_company(c, profile, ALERT_MAX_AGE_DAYS, state, only_new=True)
-        except (FetchError, ValueError) as e:
-            log(f"{c['name']}: couldn't check ({e})")
+    with RunLock() as lock:
+        if not lock.acquired:
+            log("Skipping scheduled scan: previous scan is still running.")
+            return
+        state = load_state()
+        profile = cfg["profile"]
+        found = 0
+        for c in cfg["companies"]:
+            if job_intel.is_excluded_company(c.get("name"), profile) or not company_urls(c):
+                continue
+            try:
+                _, new, first = check_company(c, profile, ALERT_MAX_AGE_DAYS, state, only_new=True, allow_referral_network=True)
+            except (FetchError, ValueError) as e:
+                log(f"{c['name']}: couldn't check ({e})")
+                save_state(state)
+                continue
+            if first:
+                log(f"{c['name']}: started watching. You'll be alerted about jobs posted from now on.")
+                save_state(state)
+                continue
+            log(f"{c['name']}: {len(new)} new matching job(s)")
+            if new:
+                people = people_links(c["name"], profile)
+                when = datetime.now().strftime("%d %b, %I:%M %p")
+                for j in new:
+                    log(f"  NEW [{j.get('score', 0)}/100] {j['title']} | {j['location']} | {j['url']}")
+                    state["alerts"].append({"company": c["name"], "when": when, "job": j, "people": people})
+                write_alerts_html(state, profile)
+                send_alerts(cfg, c["name"], new, people)
+                found += len(new)
             save_state(state)
-            continue
-        if first:
-            log(f"{c['name']}: started watching. You'll be alerted about jobs posted from now on.")
-            save_state(state)
-            continue
-        log(f"{c['name']}: {len(new)} new matching job(s)")
-        if new:
-            people = people_links(c["name"], profile)
-            when = datetime.now().strftime("%d %b, %I:%M %p")
-            for j in new:
-                log(f"  NEW [{j.get('score', 0)}/100] {j['title']} | {j['location']} | {j['url']}")
-                state["alerts"].append({"company": c["name"], "when": when, "job": j, "people": people})
-            write_alerts_html(state, profile)
-            send_alerts(cfg, c["name"], new, people)
-            found += len(new)
+        blocks = build_blocks_from_state(state, profile, cfg["companies"])
+        write_results_html(
+            RESULTS_HTML, "Job Intelligence & Referral Dashboard",
+            f"Last background check: {datetime.now().strftime('%Y-%m-%d %H:%M')}.",
+            blocks, profile, state=state,
+        )
         save_state(state)
+        return found
+
+
+def cmd_dashboard(args, cfg):
+    state = load_state()
+    blocks = build_blocks_from_state(state, cfg["profile"], cfg["companies"])
+    write_results_html(
+        RESULTS_HTML, "Job Intelligence & Referral Dashboard",
+        "Generated from retained local job & referral state.",
+        blocks, cfg["profile"], state=state,
+    )
+    print(f"Dashboard updated: {RESULTS_HTML}")
+    if not getattr(args, "no_open", False):
+        open_file(RESULTS_HTML)
+
+
+def cmd_serve(args, cfg):
+    port = int(getattr(args, "port", 8765) or 8765)
+
+    def _refresh():
+        c = load_config()
+        st = load_state()
+        with RunLock() as lock:
+            if not lock.acquired:
+                raise RuntimeError("Another scan is already running")
+            run_checks(c["companies"], c["profile"], 7, st, progress=False)
+            save_state(st)
+
+    dashboard_ui.serve_dashboard(
+        port,
+        load_state_fn=load_state,
+        save_state_fn=save_state,
+        load_config_fn=load_config,
+        build_blocks_fn=lambda st, prof: build_blocks_from_state(st, prof, load_config().get("companies")),
+        refresh_fn=_refresh,
+    )
+
+
+def cmd_track(args, cfg):
+    state = load_state()
+    ok = dashboard_ui.update_application(
+        state,
+        args.job_key,
+        status=args.status,
+        application_date=args.date,
+        contact=args.contact,
+        follow_up_date=args.followup,
+        notes=args.notes,
+    )
+    if not ok:
+        print(f"Unknown job_key '{args.job_key}'. Known keys:")
+        for k in list((state.get("applications") or {}).keys())[:10]:
+            print(f"  {k}")
+        return
     save_state(state)
-    return found
+    blocks = build_blocks_from_state(state, cfg["profile"], cfg["companies"])
+    write_results_html(
+        RESULTS_HTML, "Job Intelligence & Referral Dashboard",
+        "Updated Application Tracker.", blocks, cfg["profile"], state=state,
+    )
+    print(f"Updated application '{args.job_key}' -> {state['applications'][args.job_key]}")
+
+
+def cmd_outreach(args, cfg):
+    state = load_state()
+    ok = dashboard_ui.update_outreach(
+        state,
+        args.contact_id,
+        status=args.status,
+        notes=args.notes,
+    )
+    if not ok:
+        print(f"Unknown contact_id '{args.contact_id}'. Known contacts:")
+        for k in list((state.get("outreach") or {}).keys())[:10]:
+            print(f"  {k}")
+        return
+    save_state(state)
+    blocks = build_blocks_from_state(state, cfg["profile"], cfg["companies"])
+    write_results_html(
+        RESULTS_HTML, "Job Intelligence & Referral Dashboard",
+        "Updated Outreach Tracker.", blocks, cfg["profile"], state=state,
+    )
+    print(f"Updated outreach '{args.contact_id}' -> {state['outreach'][args.contact_id]}")
 
 
 def cmd_watch(args, cfg):
@@ -1845,6 +2101,9 @@ def add_companies(names, cfg):
     directory = load_directory()
     have = {norm_name(c["name"]) for c in cfg["companies"]}
     for name in names:
+        if job_intel.is_excluded_company(name, cfg.get("profile") or {}):
+            print(f"  {name}: excluded by profile settings")
+            continue
         if norm_name(name) in have:
             print(f"  {name}: already watching")
             continue
@@ -2045,10 +2304,11 @@ def cmd_install(args, cfg):
     os.makedirs(app, exist_ok=True)
     script = os.path.join(app, "job_alert.py")
     if os.path.abspath(__file__) != script:
-        shutil.copy2(os.path.abspath(__file__), script)
-        if os.path.exists(os.path.join(HERE, "companies.json")):
-            shutil.copy2(os.path.join(HERE, "companies.json"), os.path.join(app, "companies.json"))
-    mins = min(59, max(10, int(cfg.get("check_every_minutes", 30))))
+        for fname in ("job_alert.py", "job_intel.py", "referral_engine.py", "dashboard_ui.py", "companies.json"):
+            src_f = os.path.join(HERE, fname)
+            if os.path.exists(src_f):
+                shutil.copy2(src_f, os.path.join(app, fname))
+    mins = max(10, int(cfg.get("check_every_minutes", 360)))
     system = platform.system()
     # A stable path (e.g. /opt/homebrew/bin/python3) survives Python upgrades better.
     py = sys.executable if system == "Windows" else (shutil.which("python3") or sys.executable)
@@ -2076,18 +2336,43 @@ def cmd_install(args, cfg):
     elif system == "Windows":
         pyw = os.path.join(os.path.dirname(py), "pythonw.exe")
         exe = pyw if os.path.exists(pyw) else py
-        r = subprocess.run(["schtasks", "/Create", "/F", "/SC", "MINUTE", "/MO", str(mins), "/TN", TASK,
-                            "/TR", f'"{exe}" "{script}" run'], capture_output=True, text=True)
+        if mins >= 120:
+            # Schedule every 6 hours during daytime in Asia/Kolkata: 09:00, 15:00, 21:00
+            cmd = [
+                "schtasks", "/Create", "/F", "/SC", "DAILY", "/ST", "09:00",
+                "/RI", str(mins), "/DU", "0013:00", "/TN", TASK,
+                "/TR", f'"{exe}" "{script}" run',
+            ]
+        else:
+            cmd = ["schtasks", "/Create", "/F", "/SC", "MINUTE", "/MO", str(min(59, mins)), "/TN", TASK,
+                   "/TR", f'"{exe}" "{script}" run']
+        r = subprocess.run(cmd, capture_output=True, text=True)
         ok = r.returncode == 0
+        if ok:
+            ps_fix = (
+                f"$t=Get-ScheduledTask -TaskName '{TASK}';"
+                "$t.Settings.DisallowStartIfOnBatteries=$false;"
+                "$t.Settings.StopIfGoingOnBatteries=$false;"
+                "$t.Settings.StartWhenAvailable=$true;"
+                f"$act=New-ScheduledTaskAction -Execute $t.Actions[0].Execute -Argument $t.Actions[0].Arguments -WorkingDirectory '{app.replace(chr(39), chr(39)*2)}';"
+                "Set-ScheduledTask -TaskName $t.TaskName -Action $act -Settings $t.Settings | Out-Null"
+            )
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps_fix],
+                           capture_output=True, text=True, **_no_window())
     else:
-        line = f"*/{mins} * * * * \"{py}\" \"{script}\" run >> \"{os.path.join(DATA_DIR, 'background.txt')}\" 2>&1 # job-alert"
+        hrs = max(1, mins // 60)
+        line = (f"0 9,15,21 * * * \"{py}\" \"{script}\" run >> \"{os.path.join(DATA_DIR, 'background.txt')}\" 2>&1 # job-alert"
+                if mins >= 360 else
+                f"*/{min(59, mins)} * * * * \"{py}\" \"{script}\" run >> \"{os.path.join(DATA_DIR, 'background.txt')}\" 2>&1 # job-alert")
         cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
         lines = [l for l in (cur.stdout if cur.returncode == 0 else "").splitlines() if "# job-alert" not in l]
         r = subprocess.run(["crontab", "-"], input="\n".join(lines + [line]) + "\n", capture_output=True, text=True)
         ok = r.returncode == 0
     if ok:
-        print(f"   Done. Your computer will check every {mins} minutes while it's on, "
-              f"and pop up an alert for new jobs.")
+        if mins >= 360:
+            print("   Done. Your computer will check every 6 hours during daytime (09:00, 15:00, 21:00), and alert you for new jobs.")
+        else:
+            print(f"   Done. Your computer will check every {mins} minutes while it's on, and pop up an alert for new jobs.")
         print(f"   Every alert is also saved in {ALERTS_HTML}")
     else:
         print(f"   Couldn't set up background checks ({(r.stderr or '').strip()}).")
@@ -2130,9 +2415,25 @@ def main():
     s.add_argument("--role", help="keywords, comma separated (default: your setup, or software engineer)")
     s.add_argument("--exp", help="intern, fresher, 1-3, 3-6, 6+ or any")
     s.add_argument("--loc", help="cities, comma separated (default india = anywhere in India; 'anywhere' = no filter)")
-    for p in (s, sub.add_parser("today", help="jobs posted recently at the companies you watch")):
+    for p in (s, sub.add_parser("today", help="jobs posted recently at the companies you watch"),
+              sub.add_parser("refresh", help="manually refresh jobs and regenerate the dashboard")):
         p.add_argument("--days", type=int, default=1, help="how many days back to look (default 1)")
         p.add_argument("--no-open", action="store_true", help="don't open the results in the browser")
+    dsh = sub.add_parser("dashboard", help="regenerate dashboard from retained state without scraping")
+    dsh.add_argument("--no-open", action="store_true", help="don't open the results in the browser")
+    srv = sub.add_parser("serve", help="run local dashboard server with live tracker persistence")
+    srv.add_argument("--port", type=int, default=8765, help="local port (default 8765)")
+    tr = sub.add_parser("track", help="update application status in state.json")
+    tr.add_argument("job_key")
+    tr.add_argument("--status", choices=dashboard_ui.APP_STATUSES)
+    tr.add_argument("--date", help="application date (YYYY-MM-DD)")
+    tr.add_argument("--contact", help="referral contact name")
+    tr.add_argument("--followup", help="follow-up date (YYYY-MM-DD)")
+    tr.add_argument("--notes", help="application notes")
+    ot = sub.add_parser("outreach", help="update outreach status in state.json")
+    ot.add_argument("contact_id")
+    ot.add_argument("--status", choices=dashboard_ui.OUTREACH_STATUSES)
+    ot.add_argument("--notes", help="outreach notes")
     st = sub.add_parser("setup", help="answer the setup questions, or give the answers as options")
     st.add_argument("--role", help="menu numbers (e.g. 1 or 1,2) or your own keywords, comma separated")
     st.add_argument("--exp", help="intern, fresher, 1-3, 3-6, 6+ or any")
@@ -2161,7 +2462,10 @@ def main():
             return
         cmd = "setup"
         args.days, args.no_open = 1, False
-    commands = {"search": cmd_search, "today": cmd_today, "add": cmd_add, "find": cmd_find, "remove": cmd_remove,
+    commands = {"search": cmd_search, "today": cmd_today, "refresh": cmd_today,
+                "dashboard": cmd_dashboard, "serve": cmd_serve,
+                "track": cmd_track, "outreach": cmd_outreach,
+                "add": cmd_add, "find": cmd_find, "remove": cmd_remove,
                 "companies": cmd_companies, "setup": cmd_setup, "install": cmd_install,
                 "uninstall": cmd_uninstall, "run": cmd_run, "watch": cmd_watch,
                 "test-notify": cmd_test_notify}
